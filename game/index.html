@@ -1,0 +1,861 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Night Ferry Office — an escape room</title>
+<style>
+  html,body{margin:0;padding:0;background:#0a0e14;height:100%;overflow:hidden;
+    font-family:Georgia,'Times New Roman',serif;}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(120% 100% at 50% 0%,#16202e 0%,#0a0e14 70%);}
+  canvas{display:block;box-shadow:0 18px 70px rgba(0,0,0,.75),0 0 0 1px #2a3648;border-radius:6px;
+    cursor:pointer;max-width:100vw;max-height:100vh;}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* ============================================================
+   THE NIGHT FERRY OFFICE — an original one-room escape game.
+   Rain, a locked harbour ticket office, and the last ferry.
+   Three locks, clues in plain sight, an inventory, no network.
+   ============================================================ */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+
+/* ---------- state ---------- */
+const S = {
+  mode: 'title',            // title | play | win
+  overlay: null,            // null | poster | tide | keypad | dial | note
+  t0: 0, elapsed: 0, wonAt: 0,
+  msg: '', msgUntil: 0,
+  inv: [],                  // 'key' | 'oil' | 'token' | 'stub'
+  sel: null,                // selected inventory item
+  flags: {
+    posterSeen:false, keyTaken:false, drawerOpen:false, oilTaken:false,
+    tideSeen:false, safeOpen:false, tokenTaken:false,
+    bellHeard:false, dialSolved:false, oiled:false, tokenIn:false, gateOpen:false,
+  },
+  keypad: '', keypadShake: 0,
+  dialSeq: [], dialFlash: -1, dialFlashUntil: 0,
+  bellAnim: 0, bellStep: -1, bellStepAt: 0,
+  hintsUsed: 0, clicks: 0,
+  muted: false, hover: null, mouse: {x:0,y:0},
+  winAnim: 0, gateAnim: 0,
+};
+const CODE = '4933';                       // tide-table code
+const DIAL = ['wave','gull','wave','star']; // harbour-bell order
+const ITEMS = {
+  key:   {name:'Brass key',      desc:'It was the clock\u2019s minute hand all along.'},
+  oil:   {name:'Oil can',        desc:'For hinges that have given up.'},
+  token: {name:'Ferry token',    desc:'One crossing, stamped with a gull.'},
+  stub:  {name:'Torn ticket stub', desc:'\u201C\u2026last boat, gate dial sings wave\u2013gull\u2013\u2026\u201D The rest is torn away.'},
+};
+
+/* ---------- audio (all synthesised, no assets) ---------- */
+let AC = null;
+function audio(){ if(!AC){ try{ AC = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} }
+  if(AC && AC.state==='suspended') AC.resume(); return AC; }
+function tone(f, dur, type, gain, slideTo){
+  if(S.muted) return; const ac = audio(); if(!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain(), t = ac.currentTime;
+  o.type = type||'sine'; o.frequency.setValueAtTime(f,t);
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t+dur);
+  g.gain.setValueAtTime(gain||0.08, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t+dur);
+  o.connect(g).connect(ac.destination); o.start(t); o.stop(t+dur+0.02);
+}
+function noise(dur, gain, freq){
+  if(S.muted) return; const ac = audio(); if(!ac) return;
+  const n = Math.floor(ac.sampleRate*dur), buf = ac.createBuffer(1,n,ac.sampleRate);
+  const d = buf.getChannelData(0);
+  for(let i=0;i<n;i++) d[i] = (Math.random()*2-1)*(1-i/n);
+  const src = ac.createBufferSource(); src.buffer = buf;
+  const f = ac.createBiquadFilter(); f.type='bandpass'; f.frequency.value = freq||900;
+  const g = ac.createGain(); g.gain.value = gain||0.06;
+  src.connect(f).connect(g).connect(ac.destination); src.start();
+}
+const sfx = {
+  click:  ()=>tone(660,0.06,'triangle',0.05),
+  paper:  ()=>noise(0.18,0.05,2400),
+  pickup: ()=>{tone(880,0.12,'triangle',0.07); setTimeout(()=>tone(1320,0.16,'triangle',0.06),70);},
+  unlock: ()=>{noise(0.08,0.09,500); tone(220,0.14,'square',0.04); setTimeout(()=>tone(523,0.2,'triangle',0.07),110);},
+  denied: ()=>tone(160,0.22,'sawtooth',0.045,110),
+  keypad: ()=>tone(1046,0.07,'square',0.035),
+  bell:   (i)=>{ const f=[392,523,392,659][i%4]; tone(f,1.1,'sine',0.11); tone(f*2.76,0.7,'sine',0.035); },
+  creak:  ()=>tone(90,0.7,'sawtooth',0.05,55),
+  token:  ()=>{tone(1568,0.1,'triangle',0.07); setTimeout(()=>tone(2093,0.25,'triangle',0.06),90);},
+  horn:   ()=>{tone(174,1.6,'triangle',0.13); tone(261,1.6,'triangle',0.07);},
+  win:    ()=>{[523,659,784,1046].forEach((f,i)=>setTimeout(()=>tone(f,0.5,'triangle',0.08),i*160));},
+};
+
+/* ---------- helpers ---------- */
+function rr(x,y,w,h,r){ ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r);
+  ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
+function rect(x,y,w,h,c){ ctx.fillStyle=c; ctx.fillRect(x,y,w,h); }
+function circ(x,y,r,c){ ctx.fillStyle=c; ctx.beginPath(); ctx.arc(x,y,r,0,7); ctx.fill(); }
+function line(x1,y1,x2,y2,c,w){ ctx.strokeStyle=c; ctx.lineWidth=w||2;
+  ctx.beginPath(); ctx.moveTo(x1,y1); ctx.lineTo(x2,y2); ctx.stroke(); }
+function text(s,x,y,size,c,align,weight,font){
+  ctx.fillStyle=c; ctx.font=(weight||'')+' '+size+'px '+(font||"Georgia,'Times New Roman',serif");
+  ctx.textAlign=align||'left'; ctx.textBaseline='alphabetic'; ctx.fillText(s,x,y); }
+function grad(x,y,w,h,stops,vertical){
+  const g = vertical===false ? ctx.createLinearGradient(x,y,x+w,y)
+                             : ctx.createLinearGradient(x,y,x,y+h);
+  stops.forEach(s=>g.addColorStop(s[0],s[1])); ctx.fillStyle=g; ctx.fillRect(x,y,w,h); }
+function say(m, secs){ S.msg=m; S.msgUntil=performance.now()+(secs||4.2)*1000; }
+function has(it){ return S.inv.includes(it); }
+function give(it){ if(!has(it)){ S.inv.push(it); sfx.pickup();
+  say('Picked up: '+ITEMS[it].name+'.  '+ITEMS[it].desc, 4.6); } }
+function fmtTime(ms){ const s=Math.floor(ms/1000);
+  return Math.floor(s/60)+':'+String(s%60).padStart(2,'0'); }
+
+/* deterministic pseudo-random for scenery */
+function rng(seed){ let a=seed>>>0; return ()=>{ a=(a*1664525+1013904223)>>>0; return a/4294967296; }; }
+
+/* ---------- hotspots (single room, single frame) ---------- */
+const SPOTS = [
+  {id:'poster', x:96,  y:118, w:150, h:196, label:'Timetable poster'},
+  {id:'clock',  x:318, y:96,  w:118, h:118, label:'Harbour clock'},
+  {id:'window', x:492, y:104, w:296, h:252, label:'Rain-streaked window'},
+  {id:'bell',   x:838, y:92,  w:96,  h:150, label:'Harbour bell rope'},
+  {id:'gate',   x:972, y:118, w:236, h:398, label:'Ferry gate'},
+  {id:'drawer', x:150, y:452, w:210, h:86,  label:'Brass drawer'},
+  {id:'lamp',   x:470, y:392, w:86,  h:120, label:'Desk lamp'},
+  {id:'tide',   x:566, y:448, w:150, h:96,  label:'Tide table'},
+  {id:'safe',   x:756, y:428, w:150, h:118, label:'Keypad safe'},
+  {id:'desk',   x:120, y:540, w:800, h:26,  label:'Ticket desk'},
+];
+function spotAt(x,y){ return SPOTS.find(s=>x>=s.x&&x<=s.x+s.w&&y>=s.y&&y<=s.y+s.h) || null; }
+
+/* ============================================================ SCENE */
+function drawRoom(now){
+  const F=S.flags;
+  /* wall + floor */
+  grad(0,0,W,560,[[0,'#2b3a4a'],[0.55,'#22303f'],[1,'#1a2531']]);
+  grad(0,556,W,164,[[0,'#4a3826'],[1,'#2e2115']]);
+  const r=rng(7);
+  for(let i=0;i<9;i++){ const y=566+i*18; line(0,y,W,y,'rgba(0,0,0,.35)',2); }
+  for(let i=0;i<26;i++){ const x=r()*W, y=560+r()*150;
+    line(x,y,x+30+r()*70,y,'rgba(255,220,170,.05)',3); }
+  /* wainscot line + skirting */
+  rect(0,548,W,8,'#141d27'); rect(0,540,W,4,'#3c4c5e');
+  /* wallpaper diamonds */
+  ctx.fillStyle='rgba(255,255,255,.028)';
+  for(let x=20;x<W;x+=64) for(let y=26;y<530;y+=64){
+    ctx.beginPath(); ctx.moveTo(x,y-9); ctx.lineTo(x+9,y); ctx.lineTo(x,y+9);
+    ctx.lineTo(x-9,y); ctx.closePath(); ctx.fill(); }
+
+  drawWindow(now);
+  drawPoster(now);
+  drawClock(now);
+  drawBell(now);
+  drawGate(now);
+  drawDesk(now);
+  drawSafe(now);
+  drawLamp(now);
+  /* warm vignette from lamp */
+  const vg=ctx.createRadialGradient(512,452,60,512,452,760);
+  vg.addColorStop(0,'rgba(255,196,110,.16)'); vg.addColorStop(1,'rgba(0,0,0,.34)');
+  ctx.fillStyle=vg; ctx.fillRect(0,0,W,H);
+}
+
+function drawWindow(now){
+  const x=492,y=104,w=296,h=252;
+  /* night harbour outside */
+  grad(x,y,w,h,[[0,'#0d1b2e'],[0.62,'#16324a'],[1,'#1d4258']]);
+  circ(x+238,y+44,17,'#e8eef2'); circ(x+230,y+38,15,'#12273c'); /* moon */
+  const r=rng(31);
+  for(let i=0;i<40;i++){ circ(x+r()*w, y+r()*110, r()*1.4+0.4,'rgba(255,255,255,.65)'); }
+  /* distant shore lights */
+  for(let i=0;i<14;i++){ const lx=x+12+i*20+r()*8;
+    circ(lx,y+150+((i*37)%14),2.2,'rgba(255,190,90,.9)');
+    rect(lx-1,y+156+((i*37)%14),2,26,'rgba(255,190,90,.16)'); }
+  /* the ferry, waiting, lanterns lit */
+  const bob=Math.sin(now/900)*2.5, fx=x+58, fy=y+178+bob;
+  ctx.fillStyle='#0a141f';
+  ctx.beginPath(); ctx.moveTo(fx,fy); ctx.lineTo(fx+178,fy); ctx.lineTo(fx+158,fy+26);
+  ctx.lineTo(fx+22,fy+26); ctx.closePath(); ctx.fill();
+  rect(fx+34,fy-30,104,30,'#0e1c2a'); rect(fx+118,fy-52,10,24,'#0a141f');
+  for(let i=0;i<6;i++) rect(fx+42+i*16,fy-22,9,11,'#ffd98a');
+  circ(fx+168,fy-8,4,'#ffcf6e');
+  /* water shimmer */
+  for(let i=0;i<22;i++){ const wy=y+212+((i*53)%38), wx=x+((i*97+Math.floor(now/60))%w);
+    line(wx,wy,wx+16+((i*29)%22),wy,'rgba(160,205,230,.28)',2); }
+  /* rain on glass */
+  const rr2=rng(99);
+  ctx.strokeStyle='rgba(190,220,240,.4)'; ctx.lineWidth=1.4;
+  for(let i=0;i<46;i++){ const rx=x+rr2()*w, ry=y+((rr2()*h + now/14*(0.4+rr2()))%h);
+    ctx.beginPath(); ctx.moveTo(rx,ry); ctx.lineTo(rx-2,ry+11+rr2()*14); ctx.stroke(); }
+  /* frame + mullions */
+  ctx.strokeStyle='#3a2c1c'; ctx.lineWidth=12; ctx.strokeRect(x,y,w,h);
+  ctx.lineWidth=6; line(x+w/2,y,x+w/2,y+h,'#3a2c1c',6); line(x,y+h/2,x+w,y+h/2,'#3a2c1c',6);
+  rect(x-8,y+h,w+16,12,'#4a3826');
+  text('LAST FERRY · WHEN THE BELL SINGS', x+w/2, y+h+34, 14, '#9fb4c4','center','bold');
+}
+
+function drawPoster(now){
+  const x=96,y=118,w=150,h=196;
+  ctx.save(); ctx.translate(x+w/2,y+h/2); ctx.rotate(-0.018); ctx.translate(-w/2,-h/2);
+  rect(4,6,w,h,'rgba(0,0,0,.4)');
+  grad(0,0,w,h,[[0,'#e9dcbc'],[1,'#d8c49a']]);
+  ctx.strokeStyle='#8a6f3f'; ctx.lineWidth=3; ctx.strokeRect(6,6,w-12,h-12);
+  text('NIGHT FERRY', w/2, 34, 19, '#31435c','center','bold');
+  text('DEPARTURES', w/2, 54, 13, '#7a5c2e','center','bold');
+  line(18,64,w-18,64,'#8a6f3f',2);
+  const rows=[['18:10','LOW TIDE'],['19:40','GULL ROCK'],['21:05','LOW TIDE'],
+              ['22:30','HARBOUR'],['23:57','LAST BOAT']];
+  rows.forEach((row,i)=>{ const ry=88+i*21;
+    text(row[0],20,ry,14,'#31435c','left','bold');
+    text(row[1],w-20,ry,11,'#5c4a2a','right');
+    if(i===4){ ctx.strokeStyle='#b03a2e'; ctx.lineWidth=2.4;
+      ctx.beginPath(); ctx.ellipse(38,ry-5,30,11,-0.06,0,7); ctx.stroke();
+      text('mind the',w-20,ry+17,11,'#b03a2e','right','bold');
+      text('minute hand!',w-20,ry+31,11,'#b03a2e','right','bold'); } });
+  ctx.restore();
+}
+
+function drawClock(now){
+  const cx=377, cy=155, R=56, F=S.flags;
+  circ(cx,cy+4,R+7,'rgba(0,0,0,.4)');
+  circ(cx,cy,R+6,'#6e5326'); circ(cx,cy,R,'#efe4c8');
+  ctx.strokeStyle='#8a6f3f'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(cx,cy,R-3,0,7); ctx.stroke();
+  for(let i=0;i<12;i++){ const a=i*Math.PI/6;
+    const r1=R-12, r2=R-5;
+    line(cx+Math.sin(a)*r1,cy-Math.cos(a)*r1,cx+Math.sin(a)*r2,cy-Math.cos(a)*r2,
+         i%3===0?'#31435c':'#9a865e', i%3===0?4:2); }
+  text('XII',cx,cy-R+26,13,'#31435c','center','bold');
+  /* hour hand near twelve: the last ferry is close */
+  const ha=(11.93/12)*Math.PI*2;
+  line(cx,cy,cx+Math.sin(ha)*30,cy-Math.cos(ha)*30,'#31435c',6);
+  if(!F.keyTaken){
+    /* the minute hand is a brass key in plain sight */
+    const ma=(57/60)*Math.PI*2, kx=cx+Math.sin(ma)*44, ky=cy-Math.cos(ma)*44;
+    line(cx,cy,kx,ky,'#b8862e',5);
+    circ(kx,ky,8,'#c9973a'); circ(kx,ky,3.6,'#efe4c8');
+    line(kx,ky,kx+Math.sin(ma)*12,ky-Math.cos(ma)*12,'#b8862e',4);
+    const px=kx+Math.sin(ma)*12, py=ky-Math.cos(ma)*12;
+    line(px,py,px+8,py+3,'#b8862e',4);
+    if(Math.sin(now/420)>0.55) circ(kx-3,ky-4,2,'rgba(255,255,255,.9)');
+  } else {
+    text('no minute hand\u2026',cx,cy+34,11,'#8a6f3f','center');
+  }
+  circ(cx,cy,5,'#31435c');
+  text('HARBOUR TIME',cx,cy+R+24,12,'#9fb4c4','center','bold');
+}
+
+function drawBell(now){
+  const x=838,y=92;
+  rect(x+34,y-14,28,16,'#3a2c1c');
+  const swing = S.bellAnim>0 ? Math.sin(now/90)*0.16*Math.min(1,S.bellAnim) : Math.sin(now/1600)*0.02;
+  ctx.save(); ctx.translate(x+48,y+2); ctx.rotate(swing);
+  grad(-30,0,60,74,[[0,'#d9a94e'],[0.5,'#b8862e'],[1,'#8a6420']],false);
+  ctx.beginPath(); ctx.moveTo(-14,0); ctx.quadraticCurveTo(-30,40,-34,66);
+  ctx.lineTo(34,66); ctx.quadraticCurveTo(30,40,14,0); ctx.closePath(); ctx.fill();
+  rect(-38,64,76,9,'#8a6420'); circ(0,80,7,'#6e5326');
+  ctx.restore();
+  /* rope */
+  const sway=Math.sin(now/700)*3;
+  line(x+48,y+86,x+48+sway,y+150,'#c9b18a',4);
+  circ(x+48+sway,y+154,6,'#a68a5c');
+  text('RING FOR',x+48,y+182,12,'#9fb4c4','center','bold');
+  text('THE GATE',x+48,y+198,12,'#9fb4c4','center','bold');
+  /* signal lamps that flash the bell order */
+  const cols=['#39c2b0','#f2c14e','#39c2b0','#e8eef2'];
+  const syms=['\u2248','\uD83D\uDC26','\u2248','\u2605'];
+  for(let i=0;i<4;i++){ const lx=x+6+i*24, ly=y+214;
+    const lit = S.bellStep===i;
+    circ(lx,ly,9, lit?cols[i]:'#2c3a48');
+    ctx.strokeStyle='#54687c'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(lx,ly,9,0,7); ctx.stroke();
+    if(lit) text(syms[i],lx,ly+4,11,'#10202e','center','bold'); }
+}
+function drawGate(now){
+  const x=972,y=118,w=236,h=398, F=S.flags;
+  /* arch + harbour beyond */
+  grad(x,y,w,h,[[0,'#0d1b2e'],[0.7,'#16324a'],[1,'#1d4258']]);
+  circ(x+186,y+52,15,'#e8eef2'); circ(x+179,y+47,13,'#12273c');
+  for(let i=0;i<10;i++) circ(x+16+((i*67)%190), y+150+((i*41)%60), 2.2,'rgba(255,190,90,.9)');
+  const bob=Math.sin(now/900)*2.5;
+  ctx.fillStyle='#0a141f';
+  ctx.beginPath(); ctx.moveTo(x+28,y+268+bob); ctx.lineTo(x+208,y+268+bob);
+  ctx.lineTo(x+188,y+296+bob); ctx.lineTo(x+50,y+296+bob); ctx.closePath(); ctx.fill();
+  rect(x+62,y+238+bob,104,30,'#0e1c2a');
+  for(let i=0;i<6;i++) rect(x+70+i*16,y+246+bob,9,11,'#ffd98a');
+  text('SS LUMEN',x+118,y+288+bob,12,'#cfe0ec','center','bold');
+  for(let i=0;i<16;i++){ const wy=y+312+((i*37)%70), wx=x+((i*83+Math.floor(now/70))%w);
+    line(wx,wy,wx+18,wy,'rgba(160,205,230,.3)',2); }
+  /* iron bars, sliding open when solved */
+  const open = F.gateOpen ? S.gateAnim : 0;
+  const slide = open*(w/2-14);
+  ctx.save(); ctx.beginPath(); ctx.rect(x,y,w,h); ctx.clip();
+  for(const side of [0,1]){
+    const bx = side===0 ? x-slide : x+w/2+slide;
+    for(let i=0;i<5;i++){ const gx=bx+12+i*26;
+      grad(gx,y,9,h,[[0,'#3d4c5c'],[0.5,'#5c7086'],[1,'#2c3a48']],false);
+      ctx.beginPath(); ctx.moveTo(gx,y+2); ctx.lineTo(gx+4.5,y-12); ctx.lineTo(gx+9,y+2);
+      ctx.closePath(); ctx.fillStyle='#5c7086'; ctx.fill(); }
+    rect(bx,y+70,w/2,12,'#33424f'); rect(bx,y+300,w/2,12,'#33424f');
+  }
+  ctx.restore();
+  /* stone arch */
+  ctx.strokeStyle='#54687c'; ctx.lineWidth=16; ctx.strokeRect(x,y,w,h);
+  ctx.strokeStyle='#6d8299'; ctx.lineWidth=3; ctx.strokeRect(x-9,y-9,w+18,h+18);
+  text('FERRY GATE',x+w/2,y-22,17,'#d7e4ee','center','bold');
+  /* dial plate */
+  const dx=x+w/2, dy=y+196;
+  circ(dx,dy+3,47,'rgba(0,0,0,.45)'); circ(dx,dy,47,'#22303f');
+  ctx.strokeStyle=F.dialSolved?'#7ee2a8':'#b8862e'; ctx.lineWidth=4;
+  ctx.beginPath(); ctx.arc(dx,dy,47,0,7); ctx.stroke();
+  const syms=['\u2248','\uD83D\uDC26','\u2605','\u2693'];
+  syms.forEach((s,i)=>{ const a=i*Math.PI/2-Math.PI/2;
+    const sx=dx+Math.cos(a)*30, sy=dy+Math.sin(a)*30;
+    circ(sx,sy,13,'#31435c');
+    text(s,sx,sy+5,15,'#f2c14e','center','bold'); });
+  circ(dx,dy,9,F.dialSolved?'#7ee2a8':'#b8862e');
+  text(F.dialSolved?'DIAL SET':'GATE DIAL',dx,dy+68,12,
+       F.dialSolved?'#7ee2a8':'#9fb4c4','center','bold');
+  /* token slot + hinges */
+  const tx=x+w-44, ty=y+330;
+  rr(tx,ty,30,44,5); ctx.fillStyle='#22303f'; ctx.fill();
+  ctx.strokeStyle=F.tokenIn?'#7ee2a8':'#b8862e'; ctx.lineWidth=3; ctx.stroke();
+  rect(tx+12,ty+8,6,20,F.tokenIn?'#7ee2a8':'#0a0e14');
+  text('TOKEN',tx+15,ty+58,10,'#9fb4c4','center','bold');
+  if(F.oiled){ circ(x+16,y+86,5,'#f2c14e'); circ(x+16,y+316,5,'#f2c14e');
+    text('oiled',x+16,y+106,10,'#f2c14e','center'); }
+  else { text('rusty hinges',x+52,y+92,11,'#c98a5a','center'); }
+}
+
+function drawDesk(now){
+  const F=S.flags;
+  /* counter */
+  grad(104,540,824,26,[[0,'#6b4e2e'],[1,'#4a3826']]);
+  rect(104,540,824,5,'#8a6a42');
+  grad(120,566,792,86,[[0,'#4a3826'],[1,'#33261a']]);
+  for(let i=0;i<5;i++) rect(140+i*160,578,132,60,'rgba(0,0,0,.18)');
+  /* brass drawer (lock 1) */
+  const dx=150,dy=452,dw=210,dh=86;
+  rect(dx-6,dy-8,dw+12,10,'#6b4e2e');
+  if(F.drawerOpen){
+    grad(dx,dy,dw,dh,[[0,'#241a10'],[1,'#171008']]);
+    rect(dx-16,dy+dh-16,dw+32,20,'#7a5a34');           /* pulled-out tray */
+    rect(dx-16,dy+dh-16,dw+32,5,'#9a7648');
+    if(!F.oilTaken) drawOilCan(dx+52,dy+dh-46,0.9);
+    if(!has('stub')) drawStub(dx+128,dy+dh-40,0.9);
+    text('DRAWER OPEN',dx+dw/2,dy+30,13,'#7ee2a8','center','bold');
+  } else {
+    grad(dx,dy,dw,dh,[[0,'#8a6420'],[0.5,'#b8862e'],[1,'#7a5a1e']]);
+    ctx.strokeStyle='#5c4416'; ctx.lineWidth=3; ctx.strokeRect(dx+8,dy+8,dw-16,dh-16);
+    circ(dx+dw/2,dy+34,13,'#5c4416'); circ(dx+dw/2,dy+34,9,'#22303f');
+    rect(dx+dw/2-2.5,dy+34,5,11,'#22303f');
+    rr(dx+dw/2-34,dy+56,68,12,6); ctx.fillStyle='#5c4416'; ctx.fill();
+    text('BRASS DRAWER',dx+dw/2,dy-16,13,'#d7e4ee','center','bold');
+  }
+  /* ticket stacks + stamp on counter */
+  for(let i=0;i<4;i++) rect(392,528-i*4,54,4,i%2?'#e9dcbc':'#d8c49a');
+  text('TICKETS',419,522,10,'#9fb4c4','center','bold');
+  circ(880,532,10,'#8a3b2e'); rect(874,512,12,14,'#6b4e2e');
+  /* tide table sheet under the lamp (clue in plain sight) */
+  const tx=566,ty=448,tw=150,th=96;
+  ctx.save(); ctx.translate(tx+tw/2,ty+th/2); ctx.rotate(0.02); ctx.translate(-tw/2,-th/2);
+  rect(3,5,tw,th,'rgba(0,0,0,.4)');
+  grad(0,0,tw,th,[[0,'#f0e6cc'],[1,'#ddcba4']]);
+  text('TIDE TABLE',tw/2,20,14,'#31435c','center','bold');
+  const rows=[['04:10','2.4'],['09:35','1.1'],['15:20','4.9'],['21:45','3.3']];
+  rows.forEach((r,i)=>{ const ry=40+i*15;
+    text(r[0],16,ry,12,'#5c4a2a','left');
+    text(r[1]+' m',tw-16,ry,12,'#31435c','right','bold'); });
+  ctx.strokeStyle='#b03a2e'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.ellipse(tw-34,44,24,30,0.1,0,7); ctx.stroke();
+  ctx.restore();
+  text('click to read',tx+tw/2,ty+th+18,11,'#9fb4c4','center');
+}
+
+function drawSafe(now){
+  const F=S.flags, x=756,y=428,w=150,h=118;
+  rect(x+4,y+6,w,h,'rgba(0,0,0,.4)');
+  grad(x,y,w,h,[[0,'#3d4c5c'],[1,'#26333f']]);
+  ctx.strokeStyle='#141d27'; ctx.lineWidth=4; ctx.strokeRect(x+6,y+6,w-12,h-12);
+  if(F.safeOpen){
+    grad(x+14,y+14,w-28,h-28,[[0,'#10161e'],[1,'#0a0f16']]);
+    if(!F.tokenTaken) drawToken(x+w/2,y+58,1.15);
+    text('SAFE OPEN',x+w/2,y+h-16,13,'#7ee2a8','center','bold');
+  } else {
+    /* keypad */
+    rr(x+38,y+16,74,26,4); ctx.fillStyle='#0d2b26'; ctx.fill();
+    text(S.keypad.padEnd(4,'\u00B7'),x+w/2,y+35,19,'#7ee2a8','center','bold','monospace');
+    for(let rI=0;rI<3;rI++) for(let cI=0;cI<3;cI++){
+      const bx=x+44+cI*24, by=y+50+rI*20;
+      rr(bx,by,18,15,3); ctx.fillStyle='#54687c'; ctx.fill();
+      text(String(rI*3+cI+1),bx+9,by+12,11,'#e8eef2','center','bold'); }
+    circ(x+22,y+58,10,'#b8862e'); circ(x+w-22,y+58,10,'#b8862e');
+    text('KEYPAD SAFE',x+w/2,y-10,13,'#d7e4ee','center','bold');
+  }
+}
+
+function drawLamp(now){
+  const x=512, flicker=1+Math.sin(now/130)*0.02+Math.sin(now/47)*0.012;
+  const g=ctx.createRadialGradient(x,452,10,x,452,230*flicker);
+  g.addColorStop(0,'rgba(255,214,140,.5)'); g.addColorStop(1,'rgba(255,214,140,0)');
+  ctx.fillStyle=g; ctx.fillRect(x-240,220,480,460);
+  line(x,540,x,470,'#2c3a48',7);
+  ctx.beginPath(); ctx.moveTo(x-38,472); ctx.lineTo(x+38,472); ctx.lineTo(x+20,428);
+  ctx.lineTo(x-20,428); ctx.closePath();
+  grad(x-38,428,76,44,[[0,'#2e7d6b'],[1,'#1d5a4c']]); ctx.fill();
+  circ(x,466,11,'#ffe3a3');
+  ctx.beginPath(); ctx.ellipse(x,542,34,7,0,0,7); ctx.fillStyle='#22303f'; ctx.fill();
+}
+
+/* item icons, shared by scene + inventory */
+function drawKey(x,y,s){ ctx.save(); ctx.translate(x,y); ctx.scale(s,s);
+  ctx.strokeStyle='#e0aa3e'; ctx.lineWidth=5;
+  ctx.beginPath(); ctx.arc(-12,0,9,0,7); ctx.stroke();
+  line(-4,0,20,0,'#e0aa3e',5); line(14,0,14,9,'#e0aa3e',5); line(20,0,20,12,'#e0aa3e',5);
+  ctx.restore(); }
+function drawOilCan(x,y,s){ ctx.save(); ctx.translate(x,y); ctx.scale(s,s);
+  grad(-14,-16,28,34,[[0,'#7a8a99'],[1,'#4c5a68']],false);
+  ctx.beginPath(); ctx.moveTo(-14,18); ctx.lineTo(-14,-8); ctx.lineTo(0,-18);
+  ctx.lineTo(14,-8); ctx.lineTo(14,18); ctx.closePath(); ctx.fill();
+  line(2,-16,20,-30,'#c9973a',4); circ(21,-31,3,'#f2c14e');
+  text('OIL',0,10,10,'#e8eef2','center','bold'); ctx.restore(); }
+function drawToken(x,y,s){ ctx.save(); ctx.translate(x,y); ctx.scale(s,s);
+  circ(0,0,17,'#c9973a'); circ(0,0,13,'#e0aa3e');
+  text('\uD83D\uDC26',0,6,16,'#5c4416','center','bold'); ctx.restore(); }
+function drawStub(x,y,s){ ctx.save(); ctx.translate(x,y); ctx.scale(s,s); ctx.rotate(-0.12);
+  rect(-24,-13,48,26,'#e9dcbc'); ctx.strokeStyle='#8a6f3f'; ctx.lineWidth=2;
+  ctx.strokeRect(-24,-13,48,26);
+  line(8,-13,8,13,'#b03a2e',2);
+  text('LAST',-8,0,10,'#31435c','center','bold');
+  text('BOAT',-8,11,10,'#31435c','center','bold'); ctx.restore(); }
+const ICON={key:drawKey,oil:drawOilCan,token:drawToken,stub:drawStub};
+
+/* ---------- HUD: objectives, inventory, message ---------- */
+function objectives(){
+  const F=S.flags;
+  return [
+    ['Find a way into the brass drawer', F.drawerOpen],
+    ['Open the keypad safe', F.safeOpen],
+    ['Learn the gate-dial order', F.dialSolved],
+    ['Oil the hinges, feed the token, board', F.gateOpen],
+  ];
+}
+function drawHUD(now){
+  /* top bar */
+  grad(0,0,W,64,[[0,'rgba(10,16,24,.92)'],[1,'rgba(10,16,24,.55)']]);
+  text('THE NIGHT FERRY OFFICE',26,30,20,'#f2e3bb','left','bold');
+  text('one room \u00B7 three locks \u00B7 last boat',26,52,13,'#9fb4c4');
+  const t = S.mode==='win' ? S.wonAt : (S.t0? now-S.t0 : 0);
+  text('\u23F1 '+fmtTime(t), W-26, 32, 20, '#f2e3bb','right','bold','monospace');
+  text(S.muted?'M: sound off':'M: sound on', W-26, 54, 12, '#9fb4c4','right');
+  /* objectives, left */
+  const ob=objectives();
+  rr(18,640-0,0,0,0);
+  let oy=676;
+  text('TO ESCAPE',26,oy-4*19-8,12,'#f2c14e','left','bold');
+  ob.forEach((o,i)=>{ const y=oy-(3-i)*19;
+    text(o[1]?'\u2713':'\u25CB',26,y,14,o[1]?'#7ee2a8':'#9fb4c4');
+    text(o[0],46,y,13.5,o[1]?'#7ee2a8':'#d7e4ee'); });
+  /* inventory bar, bottom centre */
+  const bw=4*86+24, bx=(W-bw)/2, by=H-92;
+  rr(bx,by,bw,80,12); ctx.fillStyle='rgba(13,20,29,.9)'; ctx.fill();
+  ctx.strokeStyle='#3c4c5e'; ctx.lineWidth=2; ctx.stroke();
+  text('INVENTORY  (click / keys 1\u20134 to select, then click where to use it)',
+       W/2,by-8,12,'#9fb4c4','center','bold');
+  for(let i=0;i<4;i++){ const sx=bx+12+i*86, it=S.inv[i];
+    rr(sx,by+10,76,60,9);
+    ctx.fillStyle = it && S.sel===it ? 'rgba(242,193,78,.24)' : 'rgba(255,255,255,.05)';
+    ctx.fill();
+    ctx.strokeStyle = it && S.sel===it ? '#f2c14e' : '#3c4c5e'; ctx.lineWidth=2; ctx.stroke();
+    text(String(i+1),sx+9,by+24,11,'#9fb4c4','left','bold');
+    if(it){ ICON[it](sx+38,by+36,0.95);
+      text(ITEMS[it].name,sx+38,by+65,10.5,'#e8eef2','center','bold'); } }
+  /* hint button */
+  rr(W-150,H-92,132,80,12); ctx.fillStyle='rgba(13,20,29,.9)'; ctx.fill();
+  ctx.strokeStyle='#3c4c5e'; ctx.lineWidth=2; ctx.stroke();
+  text('\uD83D\uDCA1 HINT (H)',W-84,H-58,16,'#f2c14e','center','bold');
+  text(S.hintsUsed? S.hintsUsed+' used':'free, no shame',W-84,H-36,12,'#9fb4c4','center');
+  /* hover label */
+  if(S.hover && S.mode==='play' && !S.overlay){
+    const s=SPOTS.find(p=>p.id===S.hover);
+    if(s){ ctx.strokeStyle='rgba(242,193,78,.75)'; ctx.lineWidth=2.5;
+      rr(s.x-4,s.y-4,s.w+8,s.h+8,10); ctx.stroke();
+      const label=s.label, tw=ctx.measureText(label).width;
+      rr(S.mouse.x+16,S.mouse.y-34,Math.max(120,label.length*8.4+22),28,8);
+      ctx.fillStyle='rgba(10,16,24,.92)'; ctx.fill();
+      text(label,S.mouse.x+27,S.mouse.y-15,14,'#f2e3bb','left','bold'); } }
+  /* message bar */
+  if(S.msg && now<S.msgUntil){
+    rr(240,74,800,44,10); ctx.fillStyle='rgba(10,16,24,.9)'; ctx.fill();
+    ctx.strokeStyle='#b8862e'; ctx.lineWidth=2; ctx.stroke();
+    text(S.msg,W/2,102,16.5,'#f2e3bb','center'); }
+}
+/* ---------- overlays: close-ups ---------- */
+function panel(w,h,title){
+  rect(0,0,W,H,'rgba(5,9,14,.62)');
+  const x=(W-w)/2, y=(H-h)/2;
+  rr(x+6,y+10,w,h,16); ctx.fillStyle='rgba(0,0,0,.5)'; ctx.fill();
+  rr(x,y,w,h,16); grad(x,y,w,h,[[0,'#f0e6cc'],[1,'#ddcba4']]); ctx.fill();
+  ctx.strokeStyle='#8a6f3f'; ctx.lineWidth=3; ctx.stroke();
+  text(title,W/2,y+46,26,'#31435c','center','bold');
+  line(x+40,y+62,x+w-40,y+62,'#8a6f3f',2);
+  text('click outside or press Esc to step back',W/2,y+h-20,13,'#7a5c2e','center');
+  return {x,y,w,h};
+}
+function drawOverlay(now){
+  const F=S.flags;
+  if(S.overlay==='poster'){
+    const p=panel(520,470,'NIGHT FERRY DEPARTURES');
+    const rows=[['18:10','LOW TIDE','gone'],['19:40','GULL ROCK','gone'],
+                ['21:05','LOW TIDE','gone'],['22:30','HARBOUR','gone'],
+                ['23:57','LAST BOAT','tonight']];
+    rows.forEach((r,i)=>{ const y=p.y+112+i*48;
+      text(r[0],p.x+80,y,27,'#31435c','left','bold','monospace');
+      text(r[1],p.x+230,y,20,'#5c4a2a','left','bold');
+      text(r[2],p.x+p.w-60,y,15,'#8a6f3f','right');
+      if(i===4){ ctx.strokeStyle='#b03a2e'; ctx.lineWidth=3.4;
+        ctx.beginPath(); ctx.ellipse(p.x+128,y-9,72,24,-0.05,0,7); ctx.stroke(); } });
+    text('In red pencil, a clerk\u2019s hand:',W/2,p.y+368,16,'#7a5c2e','center');
+    text('\u201Cmind the minute hand \u2014 it opens more than time.\u201D',
+         W/2,p.y+398,20,'#b03a2e','center','bold');
+  }
+  if(S.overlay==='tide'){
+    const p=panel(520,470,'TIDE TABLE \u00B7 HARBOUR OFFICE');
+    text('heights in metres, circled by the clerk',W/2,p.y+92,15,'#7a5c2e','center');
+    const rows=[['04:10','2.4'],['09:35','1.1'],['15:20','4.9'],['21:45','3.3']];
+    rows.forEach((r,i)=>{ const y=p.y+142+i*52;
+      text(r[0],p.x+110,y,26,'#5c4a2a','left','bold','monospace');
+      text(r[1]+' m',p.x+p.w-110,y,26,'#31435c','right','bold','monospace');
+      if(i===2||i===3){ ctx.strokeStyle='#b03a2e'; ctx.lineWidth=3;
+        ctx.beginPath(); ctx.ellipse(p.x+p.w-122,y-9,58,24,0.06,0,7); ctx.stroke(); } });
+    text('Lamp-light note: \u201Csafe keeps the high water:',W/2,p.y+368,16,'#7a5c2e','center');
+    text('afternoon first, then the night tide.\u201D',W/2,p.y+396,18,'#b03a2e','center','bold');
+  }
+  if(S.overlay==='keypad'){
+    rect(0,0,W,H,'rgba(5,9,14,.62)');
+    const w=380,h=520,x=(W-w)/2,y=(H-h)/2;
+    const shake = S.keypadShake>now ? Math.sin(now/28)*7 : 0;
+    ctx.save(); ctx.translate(shake,0);
+    rr(x+6,y+10,w,h,18); ctx.fillStyle='rgba(0,0,0,.5)'; ctx.fill();
+    rr(x,y,w,h,18); grad(x,y,w,h,[[0,'#3d4c5c'],[1,'#26333f']]); ctx.fill();
+    ctx.strokeStyle='#141d27'; ctx.lineWidth=4; ctx.stroke();
+    text('KEYPAD SAFE',W/2,y+52,26,'#d7e4ee','center','bold');
+    rr(x+50,y+76,w-100,64,8); ctx.fillStyle='#0d2b26'; ctx.fill();
+    ctx.strokeStyle='#1d5a4c'; ctx.lineWidth=2; ctx.stroke();
+    const disp=(S.keypad+'\u00B7\u00B7\u00B7\u00B7').slice(0,4).split('').join(' ');
+    text(disp,W/2,y+120,40,'#7ee2a8','center','bold','monospace');
+    text('four digits \u00B7 the tide table knows',W/2,y+166,15,'#9fb4c4','center');
+    const keys=['1','2','3','4','5','6','7','8','9','C','0','\u232B'];
+    keys.forEach((k,i)=>{ const kx=x+50+(i%3)*100, ky=y+192+Math.floor(i/3)*72;
+      rr(kx,ky,84,58,10); ctx.fillStyle='#54687c'; ctx.fill();
+      ctx.strokeStyle='#2c3a48'; ctx.lineWidth=2; ctx.stroke();
+      text(k,kx+42,ky+39,26,'#e8eef2','center','bold','monospace'); });
+    text('type digits, or click \u00B7 Esc to step back',W/2,y+h-22,13,'#9fb4c4','center');
+    ctx.restore();
+  }
+  if(S.overlay==='dial'){
+    rect(0,0,W,H,'rgba(5,9,14,.62)');
+    const w=560,h=520,x=(W-w)/2,y=(H-h)/2;
+    rr(x+6,y+10,w,h,18); ctx.fillStyle='rgba(0,0,0,.5)'; ctx.fill();
+    rr(x,y,w,h,18); grad(x,y,w,h,[[0,'#2b3a4a'],[1,'#1a2531']]); ctx.fill();
+    ctx.strokeStyle='#b8862e'; ctx.lineWidth=3; ctx.stroke();
+    text('FERRY GATE DIAL',W/2,y+52,26,'#f2e3bb','center','bold');
+    text('press the four signs in the order the harbour bell sings them',
+         W/2,y+84,15,'#9fb4c4','center');
+    /* progress pips */
+    for(let i=0;i<4;i++){ circ(W/2-66+i*44,y+122,13,
+      i<S.dialSeq.length?'#f2c14e':'#2c3a48');
+      ctx.strokeStyle='#54687c'; ctx.lineWidth=2;
+      ctx.beginPath(); ctx.arc(W/2-66+i*44,y+122,13,0,7); ctx.stroke(); }
+    const defs=[['wave','\u2248','WAVE','#39c2b0'],['gull','\uD83D\uDC26','GULL','#f2c14e'],
+                ['star','\u2605','STAR','#e8eef2'],['anchor','\u2693','ANCHOR','#e08a5a']];
+    defs.forEach((d,i)=>{ const bx=x+52+(i%2)*248, by=y+156+Math.floor(i/2)*138;
+      const lit=S.dialFlash===i && S.dialFlashUntil>now;
+      rr(bx,by,208,118,14); ctx.fillStyle=lit?'rgba(242,193,78,.32)':'rgba(255,255,255,.06)';
+      ctx.fill(); ctx.strokeStyle=lit?'#f2c14e':'#54687c'; ctx.lineWidth=3; ctx.stroke();
+      text(d[1],bx+104,by+62,44,d[3],'center','bold');
+      text(d[2],bx+104,by+98,17,'#d7e4ee','center','bold'); });
+    text(S.flags.bellHeard?'the bell sang: wave \u00B7 gull \u00B7 wave \u00B7 star'
+                          :'you have not rung the harbour bell yet',
+         W/2,y+h-52,16, S.flags.bellHeard?'#7ee2a8':'#c98a5a','center','bold');
+    text('Esc to step back',W/2,y+h-24,13,'#9fb4c4','center');
+  }
+}
+
+/* ---------- title + win ---------- */
+function drawTitle(now){
+  rect(0,0,W,H,'rgba(5,9,14,.45)');
+  const bob=Math.sin(now/800)*4;
+  text('\u2693',W/2,150+bob,54,'#f2c14e','center');
+  text('THE NIGHT FERRY OFFICE',W/2,232,58,'#f2e3bb','center','bold');
+  text('an escape room in one rain-streaked room',W/2,272,21,'#cfe0ec','center');
+  const lines=[
+    'The last ferry leaves when the harbour bell sings.',
+    'You are locked in the ticket office: a brass drawer,',
+    'a keypad safe, and a gate dial stand between you and the boat.',
+    'Every clue is in plain sight. Look closely, then click.',
+  ];
+  lines.forEach((l,i)=>text(l,W/2,330+i*30,19,'#d7e4ee','center'));
+  const pulse=1+Math.sin(now/380)*0.02;
+  ctx.save(); ctx.translate(W/2,520); ctx.scale(pulse,pulse);
+  rr(-170,-34,340,68,14); ctx.fillStyle='#b8862e'; ctx.fill();
+  ctx.strokeStyle='#f2c14e'; ctx.lineWidth=3; ctx.stroke();
+  text('\u25B6  BEGIN THE ESCAPE',0,10,24,'#1a1408','center','bold');
+  ctx.restore();
+  text('mouse + keyboard \u00B7 1\u20134 select item \u00B7 H hint \u00B7 M mute \u00B7 Esc step back',
+       W/2,596,15,'#9fb4c4','center');
+  text('original game \u00B7 plays offline \u00B7 no network, no assets, all sound synthesised',
+       W/2,626,13,'#6d8299','center');
+}
+function drawWin(now){
+  S.winAnim=Math.min(1,S.winAnim+0.004);
+  grad(0,0,W,H,[[0,'#0d1b2e'],[0.55,'#16324a'],[1,'#1d4258']]);
+  circ(1080,110,34,'#e8eef2'); circ(1064,98,30,'#12273c');
+  const r=rng(5);
+  for(let i=0;i<90;i++) circ(r()*W,r()*300,r()*1.6+0.4,'rgba(255,255,255,.7)');
+  /* shore + office behind */
+  ctx.fillStyle='#0a141f'; ctx.fillRect(0,470,420,250);
+  rect(60,360,240,120,'#0e1c2a');
+  ctx.beginPath(); ctx.moveTo(44,362); ctx.lineTo(180,306); ctx.lineTo(316,362);
+  ctx.closePath(); ctx.fillStyle='#081018'; ctx.fill();
+  for(let i=0;i<3;i++) rect(88+i*64,392,36,44,'#ffd98a');
+  text('NIGHT FERRY OFFICE',180,336,15,'#cfe0ec','center','bold');
+  for(let i=0;i<12;i++) circ(30+i*34,492+((i*29)%16),2.4,'rgba(255,190,90,.9)');
+  /* ferry sailing away */
+  const fx=430+S.winAnim*330, fy=500+Math.sin(now/700)*3, sc=1-S.winAnim*0.25;
+  ctx.save(); ctx.translate(fx,fy); ctx.scale(sc,sc);
+  ctx.fillStyle='#0a141f';
+  ctx.beginPath(); ctx.moveTo(-190,0); ctx.lineTo(190,0); ctx.lineTo(150,52);
+  ctx.lineTo(-140,52); ctx.closePath(); ctx.fill();
+  rect(-120,-58,220,58,'#0e1c2a'); rect(66,-96,18,40,'#0a141f');
+  for(let i=0;i<8;i++) rect(-104+i*26,-42,15,20,'#ffd98a');
+  circ(178,-16,7,'#ffcf6e'); circ(-178,-16,6,'#7ee2a8');
+  text('SS LUMEN',0,36,22,'#cfe0ec','center','bold');
+  ctx.restore();
+  for(let i=0;i<36;i++){ const wy=560+((i*47)%140), wx=(i*113+Math.floor(now/50))%W;
+    line(wx,wy,wx+22+((i*31)%30),wy,'rgba(160,205,230,.3)',2.5); }
+  /* rain easing off */
+  ctx.strokeStyle='rgba(190,220,240,.25)'; ctx.lineWidth=1.4;
+  const rr3=rng(77);
+  for(let i=0;i<26;i++){ const rx=rr3()*W, ry=(rr3()*H+now/9)%H;
+    ctx.beginPath(); ctx.moveTo(rx,ry); ctx.lineTo(rx-2,ry+13); ctx.stroke(); }
+  text('YOU CAUGHT THE LAST FERRY',W/2,150,50,'#f2e3bb','center','bold');
+  text('Three locks opened, one token spent, and the rain behind you.',W/2,194,20,'#cfe0ec','center');
+  const mins=S.wonAt/60000;
+  const rank = mins<3?'Harbour legend':mins<6?'Seasoned escaper':mins<10?'Steady traveller':'Just in time, sailor';
+  rr(W/2-260,232,520,118,16); ctx.fillStyle='rgba(10,16,24,.82)'; ctx.fill();
+  ctx.strokeStyle='#b8862e'; ctx.lineWidth=2.5; ctx.stroke();
+  text('escape time  '+fmtTime(S.wonAt)+'      hints  '+S.hintsUsed+'      clicks  '+S.clicks,
+       W/2,282,21,'#e8eef2','center','bold','monospace');
+  text(rank,W/2,322,24,'#f2c14e','center','bold');
+  rr(W/2-150,596,300,56,12); ctx.fillStyle='#b8862e'; ctx.fill();
+  text('\u21BB  PLAY AGAIN',W/2,633,21,'#1a1408','center','bold');
+}
+
+/* ---------- game logic ---------- */
+function hint(){
+  const F=S.flags; S.hintsUsed++;
+  if(!F.posterSeen) say('Hint: read the timetable poster \u2014 someone circled the last boat.',5);
+  else if(!F.keyTaken) say('Hint: the poster says mind the minute hand. Click the harbour clock.',5);
+  else if(!F.drawerOpen) say('Hint: select the brass key (1), then click the brass drawer.',5);
+  else if(!F.oilTaken) say('Hint: take the oil can and the torn ticket stub from the drawer.',5);
+  else if(!F.safeOpen) say('Hint: read the tide table under the lamp; the safe keeps the high water, afternoon first.',6);
+  else if(!F.tokenTaken) say('Hint: take the ferry token from the open safe.',5);
+  else if(!F.bellHeard) say('Hint: ring the harbour bell rope and watch the signal lamps.',5);
+  else if(!F.dialSolved) say('Hint: click the ferry gate dial and press wave, gull, wave, star.',5);
+  else if(!F.oiled) say('Hint: select the oil can, then click the ferry gate hinges.',5);
+  else if(!F.tokenIn) say('Hint: select the ferry token, then click the gate\u2019s token slot.',5);
+  else say('Hint: the gate is ready \u2014 click it and board!',5);
+  sfx.click();
+}
+function ringBell(){
+  const F=S.flags; S.bellAnim=1; S.bellStep=-1;
+  DIAL.forEach((_,i)=>setTimeout(()=>{ S.bellStep=i; sfx.bell(i);
+    if(i===DIAL.length-1) setTimeout(()=>{ S.bellStep=-1; S.bellAnim=0; },900);
+  }, 500+i*850));
+  if(!F.bellHeard){ F.bellHeard=true;
+    say('The bell sings over the harbour: wave \u00B7 gull \u00B7 wave \u00B7 star. The signal lamps flash the same order.',6); }
+  else say('Wave \u00B7 gull \u00B7 wave \u00B7 star \u2014 the gate dial\u2019s order.',4.5);
+}
+function tryGate(){
+  const F=S.flags;
+  if(F.gateOpen) return;
+  if(!F.dialSolved){ S.overlay='dial'; sfx.click(); return; }
+  if(S.sel==='oil' && !F.oiled){ F.oiled=true; S.sel=null; sfx.creak();
+    say('Oil sighs into the rusty hinges. They move like they remember how.',4.5); return; }
+  if(S.sel==='token' && !F.tokenIn){ F.tokenIn=true; S.sel=null; sfx.token();
+    say('The token drops with a bright clink. One crossing, paid.',4.5);
+    if(F.oiled) setTimeout(openGate,650); return; }
+  if(!F.oiled){ say('The dial is set, but the hinges are rusted solid. They need oil.',4.5); sfx.denied(); return; }
+  if(!F.tokenIn){ say('The gate waits for a ferry token in its slot.',4.5); sfx.denied(); return; }
+  openGate();
+}
+function openGate(){
+  const F=S.flags; if(F.gateOpen) return;
+  F.gateOpen=true; sfx.creak(); setTimeout(()=>sfx.horn(),700);
+  say('The gate swings wide. The SS Lumen sounds her horn \u2014 run!',5);
+  setTimeout(()=>{ S.mode='win'; S.wonAt=performance.now()-S.t0; S.winAnim=0; sfx.win(); },2600);
+}
+function clickSpot(id){
+  const F=S.flags;
+  switch(id){
+    case 'poster': F.posterSeen=true; S.overlay='poster'; sfx.paper(); break;
+    case 'clock':
+      if(!F.keyTaken){ F.keyTaken=true; give('key');
+        say('The minute hand comes away in your fingers \u2014 it is a brass key, hidden in plain sight.',5.5); }
+      else say('Eleven fifty-seven, forever. The last ferry will not wait much longer.',4);
+      break;
+    case 'window': say('Rain, harbour lights, and the SS Lumen with her lanterns lit. She leaves when the bell sings.',5); sfx.click(); break;
+    case 'bell': ringBell(); break;
+    case 'drawer':
+      if(F.drawerOpen){
+        if(!F.oilTaken){ F.oilTaken=true; give('oil'); }
+        else if(!has('stub')){ give('stub'); }
+        else say('Empty but for ticket dust and a paperclip shaped like a gull.',4);
+      } else if(S.sel==='key' || has('key')){
+        F.drawerOpen=true; S.sel=null; sfx.unlock();
+        say('Lock one: the brass key turns. Inside \u2014 an oil can and a torn ticket stub. Click to take them.',5.5);
+      } else { say('Locked. A brass keyhole, polished by years of thumbs.',4); sfx.denied(); }
+      break;
+    case 'lamp': say('The desk lamp pools gold over the tide table. Someone circled the high water.',4.5); sfx.click(); break;
+    case 'tide': F.tideSeen=true; S.overlay='tide'; sfx.paper(); break;
+    case 'safe':
+      if(F.safeOpen){
+        if(!F.tokenTaken){ F.tokenTaken=true; give('token'); }
+        else say('Empty. The safe smells faintly of brine and ink.',4);
+      } else { S.overlay='keypad'; sfx.click(); }
+      break;
+    case 'gate': tryGate(); break;
+    case 'desk': say('Ticket stubs, a stamp, and the smell of rain on wool coats.',4); sfx.click(); break;
+  }
+}
+function pressKeypad(k){
+  if(k==='C'){ S.keypad=''; sfx.click(); return; }
+  if(k==='\u232B'){ S.keypad=S.keypad.slice(0,-1); sfx.click(); return; }
+  if(S.keypad.length>=4) return;
+  S.keypad+=k; sfx.keypad();
+  if(S.keypad.length===4){
+    if(S.keypad===CODE){ S.flags.safeOpen=true; S.overlay=null; S.keypad=''; sfx.unlock();
+      say('Lock two: 4\u00B79\u00B73\u00B73 \u2014 the high water. The safe sighs open on a ferry token. Click to take it.',6); }
+    else { S.keypadShake=performance.now()+450; sfx.denied();
+      say('The safe buzzes, unimpressed. The tide table knows the order.',4.5);
+      setTimeout(()=>{ S.keypad=''; },480); }
+  }
+}
+function pressDial(sym, idx){
+  const F=S.flags; S.dialFlash=idx; S.dialFlashUntil=performance.now()+420;
+  tone([523,659,784,440][idx],0.35,'triangle',0.07);
+  S.dialSeq.push(sym);
+  const want=DIAL[S.dialSeq.length-1];
+  if(sym!==want){ S.dialSeq=[]; sfx.denied();
+    say('A dull clunk. The dial resets \u2014 ring the bell and watch the lamps again.',5); return; }
+  if(S.dialSeq.length===DIAL.length){
+    F.dialSolved=true; S.dialSeq=[]; S.overlay=null; sfx.unlock();
+    say('Lock three: wave, gull, wave, star. Somewhere in the gate, bolts draw back.',5.5);
+  }
+}
+function reset(){
+  S.mode='play'; S.overlay=null; S.t0=performance.now(); S.wonAt=0;
+  S.inv=[]; S.sel=null; S.keypad=''; S.dialSeq=[]; S.hintsUsed=0; S.clicks=0;
+  S.gateAnim=0; S.winAnim=0; S.bellStep=-1;
+  Object.keys(S.flags).forEach(k=>S.flags[k]=false);
+  say('Locked in. The last ferry leaves when the bell sings \u2014 look around, everything you need is in plain sight.',6);
+}
+
+/* ---------- input ---------- */
+function toGame(e){ const r=cv.getBoundingClientRect();
+  return { x:(e.clientX-r.left)*W/r.width, y:(e.clientY-r.top)*H/r.height }; }
+cv.addEventListener('mousemove',e=>{ const p=toGame(e); S.mouse=p;
+  const s=(S.mode==='play'&&!S.overlay)?spotAt(p.x,p.y):null;
+  S.hover=s?s.id:null; });
+cv.addEventListener('click',e=>{
+  audio(); const p=toGame(e); S.clicks++;
+  if(S.mode==='title'){ reset(); sfx.horn(); return; }
+  if(S.mode==='win'){ if(p.y>590&&p.y<660&&Math.abs(p.x-W/2)<170) reset(); return; }
+  /* overlays first */
+  if(S.overlay==='keypad'){
+    const w=380,h=520,x=(W-w)/2,y=(H-h)/2;
+    const keys=['1','2','3','4','5','6','7','8','9','C','0','\u232B'];
+    for(let i=0;i<12;i++){ const kx=x+50+(i%3)*100, ky=y+192+Math.floor(i/3)*72;
+      if(p.x>=kx&&p.x<=kx+84&&p.y>=ky&&p.y<=ky+58){ pressKeypad(keys[i]); return; } }
+    if(p.x<x||p.x>x+w||p.y<y||p.y>y+h) S.overlay=null;
+    return;
+  }
+  if(S.overlay==='dial'){
+    const w=560,h=520,x=(W-w)/2,y=(H-h)/2;
+    const defs=['wave','gull','star','anchor'];
+    for(let i=0;i<4;i++){ const bx=x+52+(i%2)*248, by=y+156+Math.floor(i/2)*138;
+      if(p.x>=bx&&p.x<=bx+208&&p.y>=by&&p.y<=by+118){ pressDial(defs[i],i); return; } }
+    if(p.x<x||p.x>x+w||p.y<y||p.y>y+h) S.overlay=null;
+    return;
+  }
+  if(S.overlay){ S.overlay=null; sfx.paper(); return; }
+  /* hint button */
+  if(p.x>=W-150&&p.x<=W-18&&p.y>=H-92&&p.y<=H-12){ hint(); return; }
+  /* inventory */
+  const bw=4*86+24, bx=(W-bw)/2, by=H-92;
+  for(let i=0;i<4;i++){ const sx=bx+12+i*86;
+    if(p.x>=sx&&p.x<=sx+76&&p.y>=by+10&&p.y<=by+70){
+      const it=S.inv[i];
+      if(it){ S.sel = S.sel===it?null:it; sfx.click();
+        say(ITEMS[it].name+' \u2014 '+ITEMS[it].desc,3.6); }
+      return; } }
+  const s=spotAt(p.x,p.y);
+  if(s) clickSpot(s.id);
+});
+window.addEventListener('keydown',e=>{
+  if(S.mode==='title'&&(e.key==='Enter'||e.key===' ')){ audio(); reset(); return; }
+  if(S.mode==='win'&&e.key==='Enter'){ reset(); return; }
+  if(e.key==='Escape'){ S.overlay=null; return; }
+  if(e.key==='m'||e.key==='M'){ S.muted=!S.muted; say(S.muted?'Sound off.':'Sound on.',2); return; }
+  if(S.mode!=='play') return;
+  if(e.key==='h'||e.key==='H'){ if(!S.overlay) hint(); return; }
+  if(S.overlay==='keypad'){
+    if(/^[0-9]$/.test(e.key)) pressKeypad(e.key);
+    else if(e.key==='Backspace') pressKeypad('\u232B');
+    return; }
+  if(S.overlay==='dial'){
+    const map={w:['wave',0],g:['gull',1],s:['star',2],a:['anchor',3]};
+    const m=map[e.key.toLowerCase()]; if(m) pressDial(m[0],m[1]);
+    return; }
+  const n=parseInt(e.key,10);
+  if(n>=1&&n<=4){ const it=S.inv[n-1];
+    if(it){ S.sel=S.sel===it?null:it; sfx.click();
+      say(ITEMS[it].name+' \u2014 '+ITEMS[it].desc,3.6); } }
+});
+
+/* ---------- screenshot staging (?shot=1..4) ---------- */
+function stage(n){
+  reset(); S.t0=performance.now()-754000; /* 12:34 on the clock */
+  const F=S.flags;
+  if(n===1){ S.mode='title'; }
+  if(n===2){ F.posterSeen=F.keyTaken=F.drawerOpen=F.oilTaken=true;
+    S.inv=['key','oil','stub']; S.sel='oil';
+    say('Lock one open. Oil can in hand \u2014 now the keypad safe and the tide table.',60); }
+  if(n===3){ F.posterSeen=F.keyTaken=F.drawerOpen=F.oilTaken=F.tideSeen=true;
+    S.inv=['key','oil','stub']; S.overlay='keypad'; S.keypad='49'; S.msg=''; }
+  if(n===4){ F.posterSeen=F.keyTaken=F.drawerOpen=F.oilTaken=F.tideSeen=true;
+    F.safeOpen=F.tokenTaken=F.bellHeard=F.dialSolved=F.oiled=F.tokenIn=F.gateOpen=true;
+    S.inv=['key','oil','stub','token']; S.gateAnim=1;
+    say('Wave, gull, wave, star \u2014 the gate swings wide. The last ferry is yours.',60); }
+}
+
+/* ---------- main loop ---------- */
+function frame(now){
+  if(S.flags.gateOpen && S.gateAnim<1) S.gateAnim=Math.min(1,S.gateAnim+0.008);
+  if(S.mode==='win') drawWin(now);
+  else { drawRoom(now); if(S.mode==='play') drawHUD(now);
+         if(S.overlay) drawOverlay(now);
+         if(S.mode==='title') drawTitle(now); }
+  requestAnimationFrame(frame);
+}
+const shot=new URLSearchParams(location.search).get('shot');
+if(shot) stage(parseInt(shot,10));
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
